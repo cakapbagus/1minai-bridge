@@ -1,0 +1,8 @@
+config.local.json
+.env
+.git
+node_modules
+*.vbs
+*.cmd
+bridge.test.mjs
+README.md
