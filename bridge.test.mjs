@@ -135,6 +135,84 @@ test('actual model works without upstreamModel; legacy alias fails clearly witho
     assert.equal((await post(base,body)).status,400);
   },{upstreamModel:undefined});
 });
+const postTo=(base,path,data,headers={'x-api-key':key})=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(data)});
+// Mock upstream that answers with the given envelope data, or plain text when no tools are active.
+const reply=data=>async(_url,options)=>{
+  const token=JSON.parse(options.body).promptObject.prompt.match(/"protocol":"([^"]+)"/)?.[1];
+  return success(typeof data==='string'?data:JSON.stringify({protocol:token,...data}));
+};
+const events=async r=>(await r.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)));
+
+test('Anthropic messages: tool_use round trip, x-api-key auth, streaming and count_tokens',async()=>{
+  const request={model:'m',max_tokens:100,system:[{type:'text',text:'sys'}],tools:[{name:'read_file',input_schema:tool.function.parameters}],
+    messages:[{role:'user',content:'Read a'},{role:'assistant',content:[{type:'thinking',thinking:'x'},{type:'tool_use',id:'t1',name:'read_file',input:{path:'a'}}]},{role:'user',content:[{type:'tool_result',tool_use_id:'t1',content:[{type:'text',text:'data'}]}]}]};
+  await withServer(reply({kind:'tool_calls',calls:[{name:'read_file',arguments:{path:'b'}}]}),async base=>{
+    const out=await (await postTo(base,'/messages?beta=true',request)).json();
+    assert.equal(out.stop_reason,'tool_use');assert.deepEqual(out.content[0].input,{path:'b'});assert.ok(out.usage.input_tokens>0);
+    const stream=await events(await postTo(base,'/messages',{...request,stream:true}));
+    assert.deepEqual(stream.map(e=>e.type),['message_start','content_block_start','content_block_delta','content_block_stop','message_delta','message_stop']);
+    assert.equal(stream[2].delta.partial_json,'{"path":"b"}');
+    assert.ok((await (await postTo(base,'/messages/count_tokens',request)).json()).input_tokens>0);
+  });
+});
+test('Anthropic errors use the Anthropic shape and images are rejected',async()=>{
+  await withServer(async()=>{throw new Error('No upstream call expected');},async base=>{
+    const r=await postTo(base,'/messages',{model:'m',messages:[{role:'user',content:[{type:'image',source:{}}]}]});
+    assert.equal(r.status,400);const out=await r.json();assert.equal(out.type,'error');assert.equal(out.error.type,'invalid_request_error');
+    assert.equal((await postTo(base,'/messages',{}, {'x-api-key':'wrong'})).status,401);
+  });
+});
+test('Responses: text reply streams events and reports estimated usage',async()=>{
+  await withServer(reply('Halo'),async base=>{
+    const out=await (await postTo(base,'/responses',{model:'m',instructions:'sys',input:'hi'})).json();
+    assert.equal(out.object,'response');assert.equal(out.output[0].content[0].text,'Halo');assert.equal(out.usage.output_tokens,1);
+    const stream=await events(await postTo(base,'/responses',{model:'m',input:'hi',stream:true}));
+    assert.equal(stream[0].type,'response.created');assert.equal(stream.at(-1).type,'response.completed');
+    assert.ok(stream.some(e=>e.type==='response.output_text.delta'&&e.delta==='Halo'));
+  });
+});
+test('Responses: function, custom and namespaced tools; history items accepted',async()=>{
+  const tools=[{type:'function',name:'read_file',parameters:tool.function.parameters},{type:'custom',name:'apply_patch'},{type:'namespace',name:'mcp',tools:[{type:'function',name:'ping'}]},{type:'web_search'}];
+  const input=[{role:'user',content:[{type:'input_text',text:'go'}]},{type:'reasoning',summary:[]},{type:'custom_tool_call',call_id:'c1',name:'apply_patch',input:'p'},{type:'custom_tool_call_output',call_id:'c1',output:'ok'}];
+  for(const [name,args,expected] of [['read_file',{path:'a'},{type:'function_call',name:'read_file'}],['apply_patch',{input:'*** patch'},{type:'custom_tool_call',input:'*** patch'}],['mcp__ping',{},{type:'function_call',name:'ping',namespace:'mcp'}]]){
+    await withServer(reply({kind:'tool_calls',calls:[{name,arguments:args}]}),async base=>{
+      const r=await postTo(base,'/responses',{model:'m',tools,input},{Authorization:`Bearer ${key}`});
+      const item=(await r.json()).output[0];for(const [k,v] of Object.entries(expected))assert.equal(item[k],v);
+    });
+  }
+});
+test('Responses: previous_response_id rejected without calling upstream',async()=>{
+  await withServer(async()=>{throw new Error('No upstream call expected');},async base=>{
+    assert.equal((await postTo(base,'/responses',{model:'m',input:'hi',previous_response_id:'resp_1'})).status,400);
+  });
+});
+test('Gemini: function call round trip, SSE, slash model IDs and countTokens',async()=>{
+  const auth={'x-goog-api-key':key};
+  const request={systemInstruction:{parts:[{text:'sys'}]},tools:[{functionDeclarations:[{name:'read_file',parametersJsonSchema:tool.function.parameters}]}],
+    contents:[{role:'user',parts:[{text:'go'}]},{role:'model',parts:[{functionCall:{name:'read_file',args:{path:'a'}},thoughtSignature:'s'}]},{role:'user',parts:[{functionResponse:{name:'read_file',response:{output:'data'}}}]}]};
+  await withServer(async(url,options)=>{
+    const sent=JSON.parse(options.body);assert.equal(sent.model,'vendor/model');
+    const messages=JSON.parse(sent.promptObject.prompt.split('CONVERSATION_JSON:\n')[1].split('\nEND_CONVERSATION')[0]);
+    assert.equal(messages.at(-1).tool_call_id,messages.at(-2).tool_calls[0].id);
+    return reply({kind:'tool_calls',calls:[{name:'read_file',arguments:{path:'b'}}]})(url,options);
+  },async base=>{
+    const root=base+'beta/models/';
+    const out=await (await postTo(root,'vendor%2Fmodel:generateContent',request,auth)).json();
+    assert.deepEqual(out.candidates[0].content.parts[0].functionCall.args,{path:'b'});assert.ok(out.usageMetadata.totalTokenCount>0);
+    const stream=await events(await postTo(root,'vendor/model:streamGenerateContent?alt=sse',request,auth));
+    assert.equal(stream[0].candidates[0].finishReason,'STOP');
+    assert.ok((await (await postTo(root,'vendor/model:countTokens',request,auth)).json()).totalTokens>0);
+  });
+});
+test('Gemini: model list and Gemini-shaped errors without upstream calls',async()=>{
+  const catalog={get:async()=>({models:[{id:'model-A',name:'A'}],source:'live'})};
+  await withServer(async()=>{throw new Error('No upstream call expected');},async base=>{
+    const list=await (await fetch(base+'beta/models',{headers:{'x-goog-api-key':key}})).json();
+    assert.equal(list.models[0].name,'models/model-A');
+    const r=await postTo(base+'beta/models/','m:generateContent',{contents:[{role:'user',parts:[{inlineData:{data:'x'}}]}]},{'x-goog-api-key':key});
+    assert.equal(r.status,400);assert.equal((await r.json()).error.status,'INVALID_ARGUMENT');
+  },{},{catalog});
+});
 test('catalog uses dropdown IDs not display labels, excludes placeholder and deduplicates',()=>{
   const rows=normalizeModels({models:[{modelId:'model-a',name:'Model A',provider:'vendor'},{modelId:'NOT_APPLICABLE'},{modelId:'model-a',name:'Model A updated'},{modelId:'vendor/model-b'}]});
   assert.deepEqual(rows.map(m=>m.id),['model-a','vendor/model-b']);

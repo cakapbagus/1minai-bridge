@@ -5,15 +5,18 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { networkDetails } from './network-errors.mjs';
 import { validModelId, createCatalog, readSnapshot } from './models.mjs';
+import { object, Fault, requireThat } from './fault.mjs';
+import { fromAnthropic, fromResponses, replyAnthropic, replyResponses, anthropicError, estimateTokens,
+  fromGemini, replyGemini, geminiError } from './formats.mjs';
 
 export const ALIAS = 'minai-agent';
-const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
-class Fault extends Error {
-  constructor(status, message) { super(message); this.status = status; }
-}
-function requireThat(ok, message, status = 400) {
-  if (!ok) throw new Fault(status, message);
-}
+const FORMATS = {
+  '/v1/chat/completions': {},
+  '/v1/messages': { parse: fromAnthropic, reply: replyAnthropic },
+  '/v1/responses': { parse: fromResponses, reply: replyResponses }
+};
+// Gemini puts the model ID and the method in the path; model IDs may contain slashes.
+const GEMINI = /^\/v1beta\/models\/(.+):(generateContent|streamGenerateContent|countTokens)$/;
 
 export function prepare(body) {
   requireThat(object(body), 'Body must be an object.');
@@ -141,11 +144,14 @@ export function createBridge(config, { fetchImpl = fetch, catalog = null, log = 
     let stage = 'request';
     let held = false, queueMs = 0, upstreamStatus = '-', logModel = '-', logged = false;
     const startedAt = Date.now();
-    const isChat = req.method === 'POST' && req.url?.split('?')[0] === '/v1/chat/completions';
+    const route = req.url?.split('?')[0];
+    const isGemini = route?.startsWith('/v1beta/');
+    const isChat = req.method === 'POST' && (Object.hasOwn(FORMATS, route) || /:(generateContent|streamGenerateContent)$/.test(route));
+    const isAnthropic = route === '/v1/messages' || route === '/v1/messages/count_tokens';
     try {
-      const path = new URL(req.url, 'http://localhost').pathname;
+      const { pathname: path, searchParams } = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && path === '/health') return send(res,200,{status:'ok', version:'2.0', mode:'experimental-tool-emulation',modelSelection:'request'});
-      requireThat(equal(req.headers.authorization, `Bearer ${config.bridgeKey}`), 'Invalid local bridge API key.', 401);
+      requireThat(equal(req.headers.authorization, `Bearer ${config.bridgeKey}`) || equal(req.headers['x-api-key'], config.bridgeKey) || equal(req.headers['x-goog-api-key'], config.bridgeKey), 'Invalid local bridge API key.', 401);
       if (req.method === 'GET' && path === '/v1/models') {
         let listing={models:[],source:'none'};
         if(catalog){stage='model-catalog';listing=await catalog.get();}
@@ -154,8 +160,31 @@ export function createBridge(config, { fetchImpl = fetch, catalog = null, log = 
         res.setHeader('X-Model-Catalog-Source',listing.source);
         return send(res,200,{object:'list',data});
       }
-      requireThat(req.method === 'POST' && path === '/v1/chat/completions', 'Use /v1/chat/completions.', 404);
-      const body = await jsonBody(req, 2 * 1024 * 1024);
+      if (req.method === 'GET' && path === '/v1beta/models') {
+        let listing={models:[]};
+        if(catalog){stage='model-catalog';listing=await catalog.get();}
+        return send(res,200,{models:listing.models.map(m=>({name:`models/${m.id}`,displayName:m.name??m.id,supportedGenerationMethods:['generateContent','countTokens']}))});
+      }
+      const gemini = req.method === 'POST' ? GEMINI.exec(path) : null;
+      let geminiModel;
+      if (gemini) {
+        try { geminiModel = decodeURIComponent(gemini[1]); } catch { throw new Fault(400, 'Invalid model ID in path.'); }
+      }
+      if (gemini?.[2] === 'countTokens') {
+        const request = await jsonBody(req, 2 * 1024 * 1024);
+        const counted = fromGemini(request.generateContentRequest ?? request, ALIAS);
+        return send(res,200,{totalTokens:estimateTokens(prepare(counted).prompt)});
+      }
+      if (req.method === 'POST' && path === '/v1/messages/count_tokens') {
+        const counted = fromAnthropic(await jsonBody(req, 2 * 1024 * 1024));
+        // The model ID does not affect the estimate.
+        return send(res,200,{input_tokens:estimateTokens(prepare({...counted,model:ALIAS}).prompt)});
+      }
+      requireThat(gemini || (req.method === 'POST' && Object.hasOwn(FORMATS, path)), 'Use /v1/chat/completions, /v1/messages, /v1/responses or /v1beta/models/{model}:generateContent.', 404);
+      const stream = gemini?.[2] === 'streamGenerateContent' ? (searchParams.get('alt') === 'sse' ? 'sse' : 'array') : false;
+      const format = gemini ? { parse: raw => fromGemini(raw, geminiModel, stream), reply: replyGemini } : FORMATS[path];
+      const raw = await jsonBody(req, 2 * 1024 * 1024);
+      const body = format.parse ? format.parse(raw) : raw;
       const context = prepare(body);
       const selectedModel=body.model===ALIAS?config.upstreamModel:body.model;
       requireThat(validModelId(selectedModel), 'Legacy minai-agent needs upstreamModel; select an actual model ID in 9router instead.');
@@ -188,7 +217,12 @@ export function createBridge(config, { fetchImpl = fetch, catalog = null, log = 
       requireThat(result.aiRecord?.status === 'SUCCESS', '1minAI did not return a SUCCESS record.', 502);
       const parts = result.aiRecord?.aiRecordDetail?.resultObject;
       requireThat(Array.isArray(parts) && parts.length > 0 && parts.every(x => typeof x === 'string'), 'Unexpected 1minAI resultObject format.', 502);
-      const message = decode(parts.join(''), context);
+      const text = parts.join('');
+      const message = decode(text, context);
+      if (format.reply) {
+        const usage = { input_tokens: estimateTokens(context.prompt), output_tokens: estimateTokens(text) };
+        return format.reply(res, { chat: body, message, usage, send });
+      }
       const finish = message.tool_calls ? 'tool_calls' : 'stop';
       const base = { id:`chatcmpl-${randomUUID()}`, created:Math.floor(Date.now()/1000),model:body.model };
       if (!body.stream) return send(res,200,{...base,object:'chat.completion',choices:[{index:0,message,finish_reason:finish}]});
@@ -206,9 +240,10 @@ export function createBridge(config, { fetchImpl = fetch, catalog = null, log = 
       const status = controller.signal.aborted ? 504 : error.status ?? 502;
       const details = networkDetails(error);
       if (error.retryAfter) res.setHeader('Retry-After', String(error.retryAfter));
-      send(res,status,{error:{type:'bridge_error',stage,
+      const text = controller.signal.aborted ? 'Upstream timed out or client cancelled.' : error instanceof Fault ? error.message : details.message;
+      send(res,status,isGemini ? geminiError(status,text,stage) : isAnthropic ? anthropicError(status,text,stage) : {error:{type:'bridge_error',stage,
         ...(error instanceof Fault || controller.signal.aborted ? {} : {codes:details.codes}),
-        message:controller.signal.aborted ? 'Upstream timed out or client cancelled.' : error instanceof Fault ? error.message : details.message}});
+        message:text}});
     } finally {
       clearTimeout(timer);
       if (held) queue.release();

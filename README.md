@@ -1,6 +1,8 @@
-# 1minAI bridge v2.0 (OpenAI-compatible)
+# 1minAI bridge v2.0 (OpenAI, Anthropic, dan Gemini compatible)
 
-Bridge lokal yang mengubah API 1minAI menjadi endpoint OpenAI Chat Completions di `http://127.0.0.1:20129/v1`. Bridge dapat dipakai langsung oleh klien mana pun, atau lewat router OpenAI-compatible seperti 9router dan router lain.
+Bridge lokal yang mengubah API 1minAI menjadi endpoint OpenAI Chat Completions, OpenAI Responses, dan Anthropic Messages di `http://127.0.0.1:20129/v1`, serta Gemini API di `http://127.0.0.1:20129/v1beta`. Bridge dapat dipakai langsung oleh klien mana pun, atau lewat router seperti 9router dan router lain.
+
+> **Hanya mendukung teks.** Gambar, audio, file, dan dokumen ditolak dengan `400`. Matikan fitur tersebut di klien.
 
 Klien yang sudah dipakai: Zed, VS Code, dan Magpie. Semuanya memakai Base URL dan key yang sama (lihat "Menyambungkan klien dan router").
 
@@ -83,12 +85,74 @@ ID model valid yang ditambahkan secara manual juga diteruskan meskipun belum ada
 
 ## Menyambungkan klien dan router
 
-Ada dua jalur. Keduanya memakai format OpenAI Chat Completions:
+Ada dua jalur:
 
 - **Langsung:** klien (Zed, VS Code, Magpie) menunjuk ke `http://127.0.0.1:20129/v1` dengan API key = `bridgeKey`.
 - **Lewat router:** router (9router atau lainnya) memegang provider kustom ke bridge, lalu klien menunjuk ke endpoint dan key router.
 
-Pengaturan yang sama untuk semua klien: tools aktif, gambar nonaktif, parallel tool calls nonaktif, format Chat Completions.
+Pengaturan yang sama untuk semua klien: tools aktif, gambar nonaktif, parallel tool calls nonaktif.
+
+### Endpoint
+
+| Endpoint | Format | Autentikasi (`bridgeKey`) |
+|---|---|---|
+| `POST /v1/chat/completions` | OpenAI Chat Completions | `Authorization: Bearer` |
+| `POST /v1/responses` | OpenAI Responses | `Authorization: Bearer` |
+| `POST /v1/messages` | Anthropic Messages | `x-api-key` atau `Authorization: Bearer` |
+| `POST /v1/messages/count_tokens` | Perkiraan token input | sama seperti `/v1/messages` |
+| `POST /v1beta/models/{model}:generateContent` dan `:streamGenerateContent` | Gemini | `x-goog-api-key` atau `Authorization: Bearer` |
+| `POST /v1beta/models/{model}:countTokens` | Perkiraan token input | sama seperti Gemini |
+| `GET /v1beta/models` | Daftar model Gemini | sama seperti Gemini |
+
+Aturan di bawah juga berlaku untuk endpoint Gemini (`usageMetadata` berisi perkiraan, `responseSchema` ditolak). Key lewat `?key=` di URL tidak diterima.
+
+Pada `/v1/responses` dan `/v1/messages`:
+
+- `usage` adalah **perkiraan** (byte/4), bukan hitungan token atau kredit 1minAI.
+- Parameter seperti `max_tokens`, `temperature`, `thinking`, `reasoning`, dan `cache_control` diabaikan.
+- Tool bawaan server (misalnya `web_search`) tidak diteruskan ke model. Structured output ditolak.
+- Responses hanya stateless: klien mengirim seluruh riwayat di `input`. `previous_response_id` dan `conversation` ditolak.
+
+Endpoint Responses, Messages, dan Gemini diuji dengan upstream tiruan, belum dengan Claude Code, Codex CLI, atau Gemini CLI asli.
+
+### Gemini CLI
+
+Base URL tanpa `/v1beta`:
+
+```powershell
+$env:GOOGLE_GEMINI_BASE_URL = 'http://127.0.0.1:20129'
+$env:GEMINI_API_KEY = 'BRIDGE_KEY_ANDA'
+gemini -m 'MODEL_ID'
+```
+
+Pilih autentikasi API key jika CLI menanyakannya. Tugas internal CLI yang memakai structured output akan menerima `400`.
+
+### Claude Code
+
+Base URL tanpa `/v1`. Isi nama model dengan ID dari `/v1/models`, termasuk model kecil yang dipakai untuk tugas latar:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:20129'
+$env:ANTHROPIC_AUTH_TOKEN = 'BRIDGE_KEY_ANDA'
+$env:ANTHROPIC_MODEL = 'MODEL_ID'
+$env:ANTHROPIC_DEFAULT_HAIKU_MODEL = 'MODEL_ID'
+claude
+```
+
+### Codex CLI
+
+Di `~/.codex/config.toml`, lalu set environment variable `MINAI_BRIDGE_KEY` ke `bridgeKey`:
+
+```toml
+model = "MODEL_ID"
+model_provider = "minai"
+
+[model_providers.minai]
+name = "1minAI bridge"
+base_url = "http://127.0.0.1:20129/v1"
+env_key = "MINAI_BRIDGE_KEY"
+wire_api = "responses"
+```
 
 ### Zed
 
@@ -134,7 +198,7 @@ Remove-Variable bridgeRouterSecret
 
 Tes check memakai hingga dua permintaan generasi berbayar: tool call, lalu jawaban berdasarkan hasil tool simulasi. Tidak mengeksekusi tool nyata. Untuk verifikasi akhir di klien editor (Zed atau VS Code), minta membuat file latihan lalu membacanya ulang dan periksa file sebenarnya.
 
-## Instalasi baruupstream 120 detik, tunggu antrean 3
+## Instalasi baru
 
 Node.js 22+ diperlukan, tanpa dependency/npm install. Klik start.cmd, masukkan API key 1minAI; setup membuat key lokal bridge dan config.local.json. Simpan key lokal itu pada custom provider di router atau langsung pada klien. API key 1minAI hanya berada dalam config lokal. Jangan bagikan config.local.json. Bridge hanya mendengarkan di 127.0.0.1:20129; panduan ini mengasumsikan klien, router, dan bridge berada pada host yang sama.
 
@@ -142,14 +206,14 @@ Node.js 22+ diperlukan, tanpa dependency/npm install. Klik start.cmd, masukkan A
 
 - Tool calling adalah emulasi melalui prompt, bukan fitur native yang terdokumentasi pada endpoint 1minAI. Seluruh riwayat/skema tool dikirim sebagai teks; pemisahan peran tidak setara API native.
 - Satu tool per giliran. Adapter memeriksa envelope, nama tool dan beberapa aturan arguments tingkat atas; validasi skema lengkap dan eksekusi tetap milik klien. Izin tool klien tetap berlaku.
-- Upstream memakai POST non-streaming. Setelah jawaban lengkap divalidasi, adapter menghasilkan SSE untuk klien/router. Tidak ada token streaming langsung, dukungan gambar/audio, atau Responses API.
-- Parameter OpenAI seperti max_tokens, temperature, stop, dan reasoning tidak dipetakan ke upstream. Limit di klien bukan jaminan batas biaya 1minAI. Riwayat dikirim ulang setiap giliran; pantau kredit pada akun 1minAI. Usage token tidak direkayasa.
+- Upstream memakai POST non-streaming. Setelah jawaban lengkap divalidasi, adapter menghasilkan SSE untuk klien/router. Tidak ada token streaming langsung. Hanya teks; gambar, audio, dan file tidak didukung.
+- Parameter OpenAI seperti max_tokens, temperature, stop, dan reasoning tidak dipetakan ke upstream. Limit di klien bukan jaminan batas biaya 1minAI. Riwayat dikirim ulang setiap giliran; pantau kredit pada akun 1minAI. Chat Completions tidak mengirim usage; Responses dan Messages mengirim perkiraan.
 - Prompt byte budget default 240.000, timeout 120 detik. Tidak ada pemotongan konteks atau retry berbayar otomatis.
 - `node diagnose.mjs` menguji DNS/HTTPS tanpa key/generasi. Diagnostik keluar secara normal; process.exit paksa telah dihapus. Assertion terdahulu pada Windows belum direproduksi di lingkungan pengembangan.
 - HTTP 429 dengan `stage: "queue"`: antrean menunggu lebih dari `queueWaitMs`; coba lagi. Pada 502, baca `stage` di body error (`upstream-connect`, `upstream-body`, `response-conversion`, atau pesan Tool emulation failed).
 - HTTP 401 lokal: periksa bridgeKey di provider. Error upstream 400/404/422: periksa ID model. 401/403: key/izin. 402/429: kredit/limit. 413: kurangi konteks. 504: timeout. Tool emulation failed: model tidak mengikuti protokol; coba model lain.
 
-Validasi v2.0: **18 tes otomatis lulus** dengan upstream tiruan, termasuk antrean dua/tiga request bersamaan, 429 saat antrean habis, dua model berurutan, routing tanpa upstreamModel, kompatibilitas alias lama, cache katalog, serta loop tool dua giliran. Snapshot berasal dari endpoint live. Integrasi v1 telah dikonfirmasi pengguna; v2.0 masih perlu dipasang dan diuji pada instalasi router/klien pengguna.
+Validasi v2.0: **26 tes otomatis lulus** dengan upstream tiruan, termasuk antrean dua/tiga request bersamaan, 429 saat antrean habis, dua model berurutan, routing tanpa upstreamModel, kompatibilitas alias lama, cache katalog, serta loop tool dua giliran. Snapshot berasal dari endpoint live. Integrasi v1 telah dikonfirmasi pengguna; v2.0 masih perlu dipasang dan diuji pada instalasi router/klien pengguna.
 
 Tes lokal tanpa kredit: `node --test bridge.test.mjs`.
 
